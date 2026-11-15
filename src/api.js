@@ -23,10 +23,23 @@ async function request(endpoint, options = {}) {
     throw new Error(`Cannot connect to SaarthiFlow backend at ${API_BASE}. Ensure the backend server is running.`);
   }
 
+  const contentType = res.headers.get('content-type') || '';
   let data;
   try {
-    data = await res.json();
-  } catch {
+    if (contentType.includes('application/json')) {
+      data = await res.json();
+    } else {
+      // Non-JSON response (e.g., HTML error page from proxy/CDN)
+      const text = await res.text();
+      if (!res.ok) {
+        throw new Error(`Server returned non-JSON response (${res.status}): ${text.slice(0, 200)}`);
+      }
+      data = null;
+    }
+  } catch (parseErr) {
+    if (!res.ok) {
+      throw new Error(`Server error (${res.status}): ${parseErr.message}`);
+    }
     data = null;
   }
 

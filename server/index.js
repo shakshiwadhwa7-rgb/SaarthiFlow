@@ -53,26 +53,9 @@ async function parseJsonBody(req) {
     req.on('end', () => {
       if (!data.trim()) return resolve({});
       try {
-    // ----------------------------------------------------
-    // DOWNLOAD EXTENSION ZIP
-    // ----------------------------------------------------
-    if ((pathname === '/saarthiflow-extension.zip' || pathname === '/api/download-extension') && method === 'GET') {
-      const zipPath = path.join(__dirname, '..', 'public', 'saarthiflow-extension.zip');
-      if (fs.existsSync(zipPath)) {
-        const stat = fs.statSync(zipPath);
-        res.writeHead(200, {
-          'Content-Type': 'application/zip',
-          'Content-Length': stat.size,
-          'Content-Disposition': 'attachment; filename="saarthiflow-extension.zip"',
-          'Access-Control-Allow-Origin': origin || '*'
-        });
-        const readStream = fs.createReadStream(zipPath);
-        return readStream.pipe(res);
-      }
-    }
         resolve(JSON.parse(data));
       } catch (err) {
-        reject(new Error('Invalid JSON: ' + err.message));
+        reject(new Error('Invalid JSON body: ' + err.message));
       }
     });
     req.on('error', reject);
