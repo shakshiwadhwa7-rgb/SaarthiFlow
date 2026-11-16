@@ -1,17 +1,21 @@
 ﻿import dns from 'dns/promises';
 
-const apiKey = process.env.GEMINI_API_KEY;
-const modelName = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
+const NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 
-let genAI = null;
-
-if (apiKey && apiKey !== 'YOUR_API_KEY' && apiKey !== 'your_gemini_api_key_here') {
-  try {
-    const { GoogleGenerativeAI } = await import('@google/generative-ai');
-    genAI = new GoogleGenerativeAI(apiKey);
-  } catch {
-    console.log('[GEMINI] Package @google/generative-ai not installed. Will use direct REST API or deterministic planner.');
+function getEnvConfig() {
+  let apiKey = (process.env.NVIDIA_API_KEY || '').trim();
+  // Strip accidental "nvidia/" prefix if mistakenly prepended to key
+  if (apiKey.startsWith('nvidia/')) {
+    apiKey = apiKey.replace(/^nvidia\//, '');
   }
+
+  let modelName = (process.env.NVIDIA_MODEL || 'meta/llama-3.1-70b-instruct').trim();
+  // Auto-prefix "nvidia/" if model is a known nvidia model missing its namespace
+  if (modelName.startsWith('nemotron-') || modelName.startsWith('cosmos-') || modelName.startsWith('nv-')) {
+    modelName = `nvidia/${modelName}`;
+  }
+
+  return { apiKey, modelName };
 }
 
 /**
@@ -105,16 +109,56 @@ export async function safeFetchUrl(rawUrl) {
   }
 }
 
+/**
+ * Robustly parses and extracts JSON from AI model response text.
+ */
+function extractJson(raw) {
+  if (typeof raw !== 'string') return raw;
+  const str = raw.trim();
+
+  // Try direct parse first
+  try {
+    return JSON.parse(str);
+  } catch {
+    // Proceed to extraction patterns
+  }
+
+  // 1. Markdown code block ```json ... ``` or ``` ... ```
+  const codeBlockMatch = str.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (codeBlockMatch) {
+    try {
+      return JSON.parse(codeBlockMatch[1].trim());
+    } catch {
+      // Continue to next heuristic
+    }
+  }
+
+  // 2. Outermost JSON object substring {...}
+  const start = str.indexOf('{');
+  const end = str.lastIndexOf('}');
+  if (start !== -1 && end > start) {
+    try {
+      return JSON.parse(str.slice(start, end + 1).trim());
+    } catch {
+      // Fall through
+    }
+  }
+
+  return JSON.parse(str);
+}
+
 function validateAndNormalizePlan(rawJson, existingTasks = []) {
   let parsed;
   try {
-    parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+    parsed = extractJson(rawJson);
   } catch (err) {
     throw new Error(`Invalid JSON returned by AI model: ${err.message}`);
   }
 
-  const summary = String(parsed.summary || 'Proposed action plan based on your request.').trim();
-  const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks : (Array.isArray(parsed.actions) ? parsed.actions : []);
+  const summary = String(parsed?.summary || 'Proposed action plan based on your request.').trim();
+  const rawTasks = Array.isArray(parsed?.tasks)
+    ? parsed.tasks
+    : (Array.isArray(parsed?.actions) ? parsed.actions : []);
 
   if (rawTasks.length === 0) {
     throw new Error('AI returned an empty plan with no actionable tasks.');
@@ -156,11 +200,97 @@ function validateAndNormalizePlan(rawJson, existingTasks = []) {
     });
   }
 
+  if (validTasks.length === 0) {
+    throw new Error('AI returned no valid tasks with non-empty titles.');
+  }
+
   return { summary, tasks: validTasks };
 }
 
 /**
- * Generates an Action Plan using Gemini AI (or fallback rules if key is missing)
+ * Calls NVIDIA's OpenAI-compatible chat completions API
+ */
+async function callNvidiaChatCompletions({ apiKey, model, messages, temperature = 0.2, maxTokens = 2048 }) {
+  const endpoint = `${NVIDIA_BASE_URL}/chat/completions`;
+  const payload = {
+    model,
+    messages,
+    temperature,
+    top_p: 0.7,
+    max_tokens: maxTokens,
+    response_format: { type: 'json_object' }
+  };
+
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(payload)
+    });
+  } catch (networkErr) {
+    throw new Error(`Failed to connect to NVIDIA API (${endpoint}): ${networkErr.message}`);
+  }
+
+  // If model returns 400 because response_format is unsupported, retry without response_format
+  if (!response.ok && response.status === 400) {
+    let errorBody = '';
+    try {
+      const cloned = response.clone();
+      const errJson = await cloned.json();
+      errorBody = JSON.stringify(errJson);
+    } catch {
+      try {
+        const cloned = response.clone();
+        errorBody = await cloned.text();
+      } catch {
+        errorBody = '';
+      }
+    }
+
+    if (errorBody.toLowerCase().includes('response_format')) {
+      delete payload.response_format;
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`
+          },
+          body: JSON.stringify(payload)
+        });
+      } catch (retryErr) {
+        throw new Error(`Failed to connect to NVIDIA API on retry: ${retryErr.message}`);
+      }
+    }
+  }
+
+  if (!response.ok) {
+    let errorDetail = `Status ${response.status} (${response.statusText})`;
+    try {
+      const errJson = await response.json();
+      errorDetail = errJson?.error?.message || errJson?.message || JSON.stringify(errJson);
+    } catch {
+      const errText = await response.text();
+      if (errText) errorDetail = errText.slice(0, 300);
+    }
+    throw new Error(`NVIDIA API Error (${response.status}): ${errorDetail}`);
+  }
+
+  const data = await response.json();
+  const rawText = data?.choices?.[0]?.message?.content;
+  if (!rawText || !rawText.trim()) {
+    throw new Error('NVIDIA API returned an empty completion response.');
+  }
+
+  return rawText;
+}
+
+/**
+ * Generates an Action Plan using NVIDIA AI (or fallback rules if key is missing or unreachable)
  */
 export async function generateActionPlan({ command, webpageUrl, webpageText, existingTasks = [], allowFallback = true }) {
   let contextText = '';
@@ -171,19 +301,23 @@ export async function generateActionPlan({ command, webpageUrl, webpageText, exi
   const existingTasksContext = existingTasks.slice(0, 10).map(t => `- [${t.priority}] ${t.title} (due: ${t.due}, project: ${t.project})`).join('\n');
 
   const systemInstruction = `You are SaarthiFlow, an Agentic Productivity Assistant.
-Generate a concrete, realistic action plan in structured JSON format:
+Generate a concrete, realistic action plan in structured JSON format.
+Respond ONLY with a valid JSON object matching this schema:
 {
   "summary": "Brief summary of the plan",
   "tasks": [
     {
       "title": "Clear action verb title",
-      "priority": "High | Medium | Low",
+      "priority": "High",
       "due": "YYYY-MM-DD",
-      "project": "Hackathon | Internships | Open Source | College | Learning | General",
+      "project": "Hackathon",
       "actionType": "create_task"
     }
   ]
-}`;
+}
+Allowed priority values: High, Medium, Low.
+Allowed project values: Hackathon, Internships, Open Source, College, Learning, General.
+Allowed actionType values: create_task, update_task, complete_task, reschedule_task, delete_task.`;
 
   const userPrompt = `USER COMMAND: "${command}"
 ${contextText}
@@ -193,57 +327,46 @@ ${existingTasksContext || 'None'}
 
 Generate the JSON plan now:`;
 
-  // Method 1: SDK if initialized
-  if (genAI) {
+  const { apiKey, modelName } = getEnvConfig();
+  const isConfigured = Boolean(
+    apiKey &&
+    apiKey.trim() &&
+    apiKey !== 'YOUR_API_KEY' &&
+    apiKey !== 'your_nvidia_api_key_here' &&
+    apiKey !== 'your_gemini_api_key_here'
+  );
+
+  // Method 1: NVIDIA AI OpenAI-compatible API
+  if (isConfigured) {
     try {
-      const model = genAI.getGenerativeModel({
+      const rawContent = await callNvidiaChatCompletions({
+        apiKey,
         model: modelName,
-        generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: userPrompt }
+        ]
       });
-      const response = await model.generateContent({
-        contents: [{ role: 'user', parts: [{ text: `${systemInstruction}\n\n${userPrompt}` }] }]
-      });
-      const text = response.response.text();
-      const plan = validateAndNormalizePlan(text, existingTasks);
+
+      const plan = validateAndNormalizePlan(rawContent, existingTasks);
       return { ...plan, isSimulated: false, model: modelName };
     } catch (err) {
-      console.warn('[GEMINI] SDK call failed, attempting REST API or fallback:', err.message);
-    }
-  }
-
-  // Method 2: Direct REST fetch if API key exists
-  if (apiKey && apiKey !== 'YOUR_API_KEY' && apiKey !== 'your_gemini_api_key_here') {
-    try {
-      const restEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-      const res = await fetch(restEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: `${systemInstruction}\n\n${userPrompt}` }] }]
-        })
-      });
-      if (res.ok) {
-        const json = await res.json();
-        const rawContent = json?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawContent) {
-          const plan = validateAndNormalizePlan(rawContent, existingTasks);
-          return { ...plan, isSimulated: false, model: modelName };
-        }
+      console.warn('[NVIDIA AI] Plan generation failed:', err.message);
+      if (!allowFallback) {
+        throw err;
       }
-    } catch (err) {
-      console.warn('[GEMINI] REST API fetch failed:', err.message);
     }
   }
 
-  // Method 3: Deterministic Intelligent Planner
-  console.log('[GEMINI] Using deterministic agent rules (API key not configured or unreachable).');
+  // Method 2: Deterministic Intelligent Planner
+  console.log('[NVIDIA AI] Using deterministic agent rules (API key not configured or unreachable).');
   const fallback = generateDeterministicFallback(command, existingTasks);
   return {
     ...fallback,
     isSimulated: true,
-    warning: !apiKey || apiKey === 'YOUR_API_KEY'
-      ? 'GEMINI_API_KEY not configured. Plan generated via deterministic agent rules.'
-      : 'Gemini API temporarily unavailable; fallback plan generated.'
+    warning: !isConfigured
+      ? 'NVIDIA_API_KEY not configured. Plan generated via deterministic agent rules.'
+      : 'NVIDIA API temporarily unavailable; fallback plan generated.'
   };
 }
 

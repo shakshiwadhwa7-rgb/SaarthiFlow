@@ -435,7 +435,7 @@
         ? 'SaarthiFlow Agent Planning…'
         : 'Structuring Action Plan (Demo)…';
       elements.loadingStageDesc.textContent = state.settings.mode === 'live'
-        ? 'Gemini Agent generating structured action items'
+        ? 'NVIDIA AI Agent generating structured action items'
         : 'Generating contextual tasks and deadlines';
 
       const planResult = await window.SF_API.planPageActions(state.pageData, state.settings);

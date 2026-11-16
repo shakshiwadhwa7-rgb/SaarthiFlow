@@ -132,7 +132,8 @@ const server = http.createServer(async (req, res) => {
         app: 'SaarthiFlow API',
         version: '1.0.0',
         database: db.isSupabaseConfigured ? 'supabase-postgresql' : 'local-persistent-store',
-        geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'YOUR_API_KEY'),
+        nvidiaConfigured: Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_API_KEY !== 'YOUR_API_KEY' && process.env.NVIDIA_API_KEY !== 'your_nvidia_api_key_here'),
+        geminiConfigured: Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_API_KEY !== 'YOUR_API_KEY' && process.env.NVIDIA_API_KEY !== 'your_nvidia_api_key_here'),
         port: PORT,
         timestamp: new Date().toISOString()
       }, origin);
@@ -242,6 +243,7 @@ const server = http.createServer(async (req, res) => {
         summary: planResult.summary,
         tasks: planResult.tasks,
         isSimulated: planResult.isSimulated,
+        model: planResult.model || 'NVIDIA AI',
         warning: planResult.warning || null
       }, origin);
     }
@@ -271,7 +273,8 @@ const server = http.createServer(async (req, res) => {
         deadlines: body.opportunity?.primaryDeadline ? [body.opportunity.primaryDeadline] : [],
         requirements: body.opportunity?.requirements || [],
         tasks: planResult.tasks,
-        isSimulated: planResult.isSimulated
+        isSimulated: planResult.isSimulated,
+        model: planResult.model || 'NVIDIA AI'
       }, origin);
     }
 
